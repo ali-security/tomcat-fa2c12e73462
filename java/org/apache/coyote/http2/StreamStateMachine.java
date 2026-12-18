@@ -97,6 +97,11 @@ class StreamStateMachine {
     }
 
 
+    final synchronized boolean canReset() {
+        return state.canReset();
+    }
+
+
     final synchronized void receivedReset() {
         stateChange(state, State.CLOSED_RST_RX);
     }
