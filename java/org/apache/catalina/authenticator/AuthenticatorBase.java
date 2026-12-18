@@ -670,21 +670,25 @@ public abstract class AuthenticatorBase extends ValveBase implements Authenticat
 
             boolean result = authenticateJaspic(request, response, jaspicState, true);
 
-            secureResponseJspic(request, response, jaspicState);
+            // '&' is deliberate since short-cut is not appropriate here - secureResponseJspic() always needs to run.
+            result = result & secureResponseJspic(request, response, jaspicState);
 
             return result;
         }
     }
 
 
-    private void secureResponseJspic(Request request, Response response, JaspicState state) {
+    private boolean secureResponseJspic(Request request, Response response, JaspicState state) throws IOException {
         try {
             state.serverAuthContext.secureResponse(state.messageInfo, null);
             request.setRequest((HttpServletRequest) state.messageInfo.getRequestMessage());
             response.setResponse((HttpServletResponse) state.messageInfo.getResponseMessage());
         } catch (AuthException e) {
             log.warn(sm.getString("authenticator.jaspicSecureResponseFail"), e);
+            response.sendError(HttpServletResponse.SC_INTERNAL_SERVER_ERROR);
+            return false;
         }
+        return true;
     }
 
 
