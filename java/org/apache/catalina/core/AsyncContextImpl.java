@@ -77,6 +77,12 @@ public class AsyncContextImpl implements AsyncContext, AsyncContextCallback {
     private final AtomicBoolean hasErrorProcessingStarted = new AtomicBoolean(false);
     private final AtomicBoolean hasOnErrorReturned = new AtomicBoolean(false);
 
+    /*
+     * ThreadLocal for passing the URL encoding state of the path derived from the request URI by dispatch() to
+     * ServletContext.getRequestDispatcher().
+     */
+    static ThreadLocal<Boolean> uriEncoded = ThreadLocal.withInitial(() -> Boolean.FALSE);
+
     public AsyncContextImpl(Request request) {
         this.request = request;
         if (log.isTraceEnabled()) {
@@ -153,21 +159,73 @@ public class AsyncContextImpl implements AsyncContext, AsyncContextCallback {
         String path;
         String cpath;
         ServletRequest servletRequest = getRequest();
-        if (servletRequest instanceof HttpServletRequest) {
-            HttpServletRequest sr = (HttpServletRequest) servletRequest;
-            path = sr.getRequestURI();
-            cpath = sr.getContextPath();
-        } else {
-            path = request.getRequestURI();
-            cpath = request.getContextPath();
+        try {
+            if (servletRequest instanceof HttpServletRequest) {
+                HttpServletRequest sr = (HttpServletRequest) servletRequest;
+                path = sr.getRequestURI();
+                cpath = sr.getContextPath();
+            } else {
+                path = request.getRequestURI();
+                cpath = request.getContextPath();
+            }
+        } catch (IllegalStateException ise) {
+            // The context path could not be derived from the request URI
+            failDispatch(ise);
+            throw ise;
         }
         if (cpath.length() > 1) {
             path = path.substring(cpath.length());
         }
-        if (!context.getDispatchersUseEncodedPaths()) {
-            path = UDecoder.URLDecode(path, StandardCharsets.UTF_8);
+        /*
+         * If the path derived from the request URI is passed on URL-encoded, mark it as such so it is handled correctly
+         * in ServletContext.getRequestDispatcher().
+         */
+        boolean pathIsEncoded = context.getDispatchersUseEncodedPaths();
+        try {
+            if (!pathIsEncoded) {
+                path = UDecoder.URLDecode(path, StandardCharsets.UTF_8);
+            }
+            uriEncoded.set(Boolean.valueOf(pathIsEncoded));
+            dispatch(path);
+        } catch (UnsupportedOperationException | IllegalArgumentException e) {
+            failDispatch(e);
+            throw e;
+        } finally {
+            uriEncoded.set(Boolean.FALSE);
         }
-        dispatch(path);
+    }
+
+
+    /**
+     * Called when {@link #dispatch()} fails because the dispatch path, that was derived by the container, could not be
+     * used. The application can't be expected to recover from this.
+     * <p>
+     * If the caller is the container thread that is processing the request, the exception propagates out of the
+     * application and is handled by the container. In any other case nothing would handle the exception on behalf of
+     * the container and the request would remain in the asynchronous state until the asynchronous timeout expired
+     * (which might be never). Dispatch to a container thread, as for a normal dispatch, but rather than dispatching
+     * the request, throw the exception so that it is handled in the same way as any other failure of an asynchronous
+     * dispatch.
+     *
+     * @param t The reason the dispatch failed
+     */
+    private void failDispatch(RuntimeException t) {
+        if (request.getCoyoteRequest().isRequestThread()) {
+            return;
+        }
+        synchronized (asyncContextLock) {
+            if (dispatch != null) {
+                // A dispatch has already been requested
+                return;
+            }
+            // Runs on a container thread where the failure is handled like any other failure of an async dispatch
+            dispatch = () -> {
+                // As for a normal dispatch, the dispatch is now being processed
+                request.getCoyoteRequest().action(ActionCode.ASYNC_DISPATCHED, null);
+                throw t;
+            };
+            request.getCoyoteRequest().action(ActionCode.ASYNC_DISPATCH, null);
+        }
     }
 
     @Override
@@ -186,6 +244,13 @@ public class AsyncContextImpl implements AsyncContext, AsyncContextCallback {
             if (dispatch != null) {
                 throw new IllegalStateException(sm.getString("asyncContextImpl.dispatchingStarted"));
             }
+            final RequestDispatcher requestDispatcher = servletContext.getRequestDispatcher(path);
+            if (!(requestDispatcher instanceof AsyncDispatcher)) {
+                // Fail before changing the state of the request so the caller can recover (e.g. complete() or
+                // dispatch to a different path)
+                throw new UnsupportedOperationException(sm.getString("asyncContextImpl.noAsyncDispatcher"));
+            }
+            final AsyncDispatcher applicationDispatcher = (AsyncDispatcher) requestDispatcher;
             if (request.getAttribute(ASYNC_REQUEST_URI) == null) {
                 request.setAttribute(ASYNC_REQUEST_URI, request.getRequestURI());
                 request.setAttribute(ASYNC_CONTEXT_PATH, request.getContextPath());
@@ -193,11 +258,6 @@ public class AsyncContextImpl implements AsyncContext, AsyncContextCallback {
                 request.setAttribute(ASYNC_PATH_INFO, request.getPathInfo());
                 request.setAttribute(ASYNC_QUERY_STRING, request.getQueryString());
             }
-            final RequestDispatcher requestDispatcher = servletContext.getRequestDispatcher(path);
-            if (!(requestDispatcher instanceof AsyncDispatcher)) {
-                throw new UnsupportedOperationException(sm.getString("asyncContextImpl.noAsyncDispatcher"));
-            }
-            final AsyncDispatcher applicationDispatcher = (AsyncDispatcher) requestDispatcher;
             final ServletRequest servletRequest = getRequest();
             final ServletResponse servletResponse = getResponse();
             this.dispatch = new AsyncRunnable(request, applicationDispatcher, servletRequest, servletResponse);
