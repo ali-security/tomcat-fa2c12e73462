@@ -24,6 +24,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
+import java.net.SocketException;
 import java.net.URI;
 import java.net.URL;
 import java.nio.file.Files;
@@ -40,6 +41,7 @@ import java.security.cert.TrustAnchor;
 import java.security.cert.X509CertSelector;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Date;
 import java.util.EnumSet;
@@ -184,6 +186,99 @@ public class TestOcspIntegration extends TomcatBaseTest {
                 testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, false, true, true, ocspPort));
     }
 
+    /*
+     * OCSPResponse with an unsuccessful responseStatus and no responseBytes. See RFC 6960, section 4.2.1.
+     */
+    private static byte[] ocspResponseWithStatus(int responseStatus) {
+        return new byte[] { 0x30, 0x03, 0x0A, 0x01, (byte) responseStatus };
+    }
+
+    @Test
+    public void testOcspSoftFailTryLater_ServerVerifiesClientCertificateOnly() throws Exception {
+        // tryLater (3) is soft-failable
+        doTestOcspClientResponse(ocspResponseWithStatus(3), HttpServletResponse.SC_OK, false);
+    }
+
+    @Test
+    public void testOcspSoftFailInternalError_ServerVerifiesClientCertificateOnly() throws Exception {
+        // internalError (2) is soft-failable
+        doTestOcspClientResponse(ocspResponseWithStatus(2), HttpServletResponse.SC_OK, false);
+    }
+
+    @Test
+    public void testOcspMalformedRequest_ServerVerifiesClientCertificateOnly() throws Exception {
+        // malformedRequest (1) is not soft-failable
+        doTestOcspClientResponse(ocspResponseWithStatus(1), HttpServletResponse.SC_OK, true);
+    }
+
+    @Test
+    public void testOcspSigRequired_ServerVerifiesClientCertificateOnly() throws Exception {
+        // sigRequired (5) is not soft-failable
+        doTestOcspClientResponse(ocspResponseWithStatus(5), HttpServletResponse.SC_OK, true);
+    }
+
+    @Test
+    public void testOcspUnauthorized_ServerVerifiesClientCertificateOnly() throws Exception {
+        // unauthorized (6) is not soft-failable
+        doTestOcspClientResponse(ocspResponseWithStatus(6), HttpServletResponse.SC_OK, true);
+    }
+
+    @Test
+    public void testOcspCertStatusUnknown_ServerVerifiesClientCertificateOnly() throws Exception {
+        // A successful response that reports the certificate status as unknown is not soft-failable
+        byte[] goodResponse = Files.readAllBytes(new File(getPath(OCSP_CLIENT_CERT_GOOD_RESPONSE)).toPath());
+        doTestOcspClientResponse(toUnknownCertStatus(goodResponse), HttpServletResponse.SC_OK, true);
+    }
+
+    @Test
+    public void testOcspHttpError_ServerVerifiesClientCertificateOnly() throws Exception {
+        byte[] goodResponse = Files.readAllBytes(new File(getPath(OCSP_CLIENT_CERT_GOOD_RESPONSE)).toPath());
+        doTestOcspClientResponse(goodResponse, HttpServletResponse.SC_INTERNAL_SERVER_ERROR, true);
+    }
+
+    @Test
+    public void testOcspResponseTooLarge_ServerVerifiesClientCertificateOnly() throws Exception {
+        // A good response followed by enough padding to exceed the maximum OCSP response size
+        byte[] goodResponse = Files.readAllBytes(new File(getPath(OCSP_CLIENT_CERT_GOOD_RESPONSE)).toPath());
+        byte[] paddedResponse = Arrays.copyOf(goodResponse, goodResponse.length + 200 * 1024);
+        doTestOcspClientResponse(paddedResponse, HttpServletResponse.SC_OK, true);
+    }
+
+    private void doTestOcspClientResponse(byte[] clientResponse, int httpStatus, boolean handshakeFailureExpected)
+            throws Exception {
+        if (handshakeFailureExpected) {
+            Assume.assumeFalse("BoringSSL does not support OCSP in a compatible way",
+                    TesterSupport.isOpenSSLVariant(sslImplementationName, OpenSSLStatus.Name.BORINGSSL));
+        }
+        try {
+            testOCSPWithClientResponder(clientResponse, httpStatus, () -> Assert.assertEquals(
+                    HttpServletResponse.SC_OK, testOCSP(OCSP_SERVER_CERT_GOOD_RESPONSE, true, false)));
+            if (handshakeFailureExpected) {
+                Assert.fail("Handshake did not fail when expected to do so.");
+            }
+        } catch (SSLHandshakeException | SocketException e) {
+            if (!handshakeFailureExpected) {
+                throw new AssertionError("Handshake failed when not expected to do so.", e);
+            }
+        }
+    }
+
+    /*
+     * Changes the certificate status in an OCSP response from good to unknown. The status good is encoded as [0]
+     * IMPLICIT NULL (0x80 0x00), unknown as [2] IMPLICIT NULL (0x82 0x00), and the status is immediately followed by
+     * thisUpdate (GeneralizedTime, 0x18 0x0F).
+     */
+    private static byte[] toUnknownCertStatus(byte[] goodResponse) {
+        byte[] result = goodResponse.clone();
+        for (int i = 0; i < result.length - 3; i++) {
+            if (result[i] == (byte) 0x80 && result[i + 1] == 0x00 && result[i + 2] == 0x18 && result[i + 3] == 0x0F) {
+                result[i] = (byte) 0x82;
+                return result;
+            }
+        }
+        throw new AssertionError("Unable to locate the certificate status in the OCSP response");
+    }
+
     public static void testLongUrlForOcspViaAIAWithTomcatNative(Tomcat tomcat) throws Exception {
         final int ocspResponderPortForClient = 8889;
         Assume.assumeTrue("Port " + ocspResponderPortForClient + " is not available.", isPortAvailable(ocspResponderPortForClient));
@@ -202,11 +297,17 @@ public class TestOcspIntegration extends TomcatBaseTest {
 
     private void testOCSPWithClientResponder(String clientResponsePath, TestOCSPAction testOCSPAction)
             throws Exception {
+        testOCSPWithClientResponder(Files.readAllBytes(new File(getPath(clientResponsePath)).toPath()),
+                HttpServletResponse.SC_OK, testOCSPAction);
+    }
+
+    private void testOCSPWithClientResponder(byte[] clientResponse, int httpStatus, TestOCSPAction testOCSPAction)
+            throws Exception {
         final int ocspResponderPortForClient = 8889;
         Assume.assumeTrue("Port " + ocspResponderPortForClient + " is not available.",
                 isPortAvailable(ocspResponderPortForClient));
-        try (FakeOcspResponder fakeOcspResponder = new FakeOcspResponder(
-                Files.readAllBytes(new File(getPath(clientResponsePath)).toPath()), ocspResponderPortForClient)) {
+        try (FakeOcspResponder fakeOcspResponder = new FakeOcspResponder(clientResponse, ocspResponderPortForClient,
+                httpStatus)) {
             fakeOcspResponder.start();
             testOCSPAction.execute();
         }
@@ -362,6 +463,7 @@ public class TestOcspIntegration extends TomcatBaseTest {
 
     private static class FakeOcspResponder implements Closeable {
         private final byte[] ocspResponse;
+        private final int httpStatus;
         private HttpServer server;
         private int port;
         private boolean strictPath = false;
@@ -374,8 +476,13 @@ public class TestOcspIntegration extends TomcatBaseTest {
         }
 
         FakeOcspResponder(byte[] ocspResponse, int port) {
+            this(ocspResponse, port, HttpServletResponse.SC_OK);
+        }
+
+        FakeOcspResponder(byte[] ocspResponse, int port, int httpStatus) {
             this.ocspResponse = ocspResponse;
             this.port = port;
+            this.httpStatus = httpStatus;
         }
 
         void start() throws IOException {
@@ -392,7 +499,7 @@ public class TestOcspIntegration extends TomcatBaseTest {
                 byte[] body = ocspResponse;
                 Headers headers = httpExchange.getResponseHeaders();
                 headers.add("Content-Type", "application/ocsp-response");
-                httpExchange.sendResponseHeaders(HttpServletResponse.SC_OK, body.length);
+                httpExchange.sendResponseHeaders(httpStatus, body.length);
                 try (OutputStream os = httpExchange.getResponseBody()) {
                     os.write(body);
                 }
