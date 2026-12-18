@@ -77,6 +77,8 @@ import org.apache.tomcat.util.net.Constants;
 import org.apache.tomcat.util.net.SSLHostConfig;
 import org.apache.tomcat.util.net.SSLHostConfigCertificate;
 import org.apache.tomcat.util.net.TesterSupport;
+import org.apache.tomcat.util.net.openssl.OpenSSLConf;
+import org.apache.tomcat.util.net.openssl.OpenSSLConfCmd;
 import org.apache.tomcat.util.net.openssl.OpenSSLStatus;
 
 import com.sun.net.httpserver.Headers;
@@ -98,6 +100,7 @@ public class TestOcspIntegration extends TomcatBaseTest {
     private static final String CLIENT_KEYSTORE_PASS = "client-password";
     private static final String OCSP_CLIENT_CERT_GOOD_RESPONSE = "ocsp-client-good.der";
     private static final String OCSP_CLIENT_CERT_REVOKED_RESPONSE = "ocsp-client-revoked.der";
+    private static final String OPENSSL_FFM_IMPLEMENTATION = "org.apache.tomcat.util.net.openssl.panama.OpenSSLImplementation";
 
     @Parameterized.Parameters(name = "{0}")
     public static Collection<Object[]> parameters() {
@@ -113,7 +116,7 @@ public class TestOcspIntegration extends TomcatBaseTest {
                 "OpenSSL", Boolean.TRUE, "org.apache.tomcat.util.net.openssl.OpenSSLImplementation"});
         */
         parameterSets.add(new Object[] {
-                "OpenSSL-FFM", Boolean.TRUE, "org.apache.tomcat.util.net.openssl.panama.OpenSSLImplementation"});
+                "OpenSSL-FFM", Boolean.TRUE, OPENSSL_FFM_IMPLEMENTATION});
 
         return parameterSets;
     }
@@ -244,6 +247,21 @@ public class TestOcspIntegration extends TomcatBaseTest {
         doTestOcspClientResponse(paddedResponse, HttpServletResponse.SC_OK, true);
     }
 
+    @Test
+    public void testOcspInvalidSignature_ServerVerifiesClientCertificateOnly() throws Exception {
+        // A good response that has been tampered with after signing must not be accepted (CVE-2026-24734)
+        byte[] goodResponse = Files.readAllBytes(new File(getPath(OCSP_CLIENT_CERT_GOOD_RESPONSE)).toPath());
+        doTestOcspClientResponse(tamperProducedAt(goodResponse), HttpServletResponse.SC_OK, true);
+    }
+
+    @Test
+    public void testOcspResponseForOtherCertificate_ServerVerifiesClientCertificateOnly() throws Exception {
+        // A correctly signed good response for a different certificate must not be accepted (CVE-2026-24734)
+        byte[] otherCertificateResponse =
+                Files.readAllBytes(new File(getPath(OCSP_SERVER_CERT_GOOD_RESPONSE)).toPath());
+        doTestOcspClientResponse(otherCertificateResponse, HttpServletResponse.SC_OK, true);
+    }
+
     private void doTestOcspClientResponse(byte[] clientResponse, int httpStatus, boolean handshakeFailureExpected)
             throws Exception {
         if (handshakeFailureExpected) {
@@ -277,6 +295,22 @@ public class TestOcspIntegration extends TomcatBaseTest {
             }
         }
         throw new AssertionError("Unable to locate the certificate status in the OCSP response");
+    }
+
+    /*
+     * Modifies the signed content of an OCSP response, invalidating its signature. The first GeneralizedTime (0x18
+     * 0x0F, YYYYMMDDHHMMSSZ) in the response is producedAt, the last digit of its seconds field is changed.
+     */
+    private static byte[] tamperProducedAt(byte[] response) {
+        byte[] result = response.clone();
+        for (int i = 0; i < result.length - 16; i++) {
+            if (result[i] == 0x18 && result[i + 1] == 0x0F && result[i + 16] == 'Z') {
+                int seconds = i + 15;
+                result[seconds] = (byte) (result[seconds] == '0' ? '1' : '0');
+                return result;
+            }
+        }
+        throw new AssertionError("Unable to locate producedAt in the OCSP response");
     }
 
     public static void testLongUrlForOcspViaAIAWithTomcatNative(Tomcat tomcat) throws Exception {
@@ -334,7 +368,8 @@ public class TestOcspIntegration extends TomcatBaseTest {
         File certificateFile = new File(getPath(SERVER_CERTIFICATE_PATH));
         File certificateKeyFile = new File(getPath(SERVER_CERTIFICATE_KEY_PATH));
         File certificateChainFile = new File(getPath(CA_CERTIFICATE_PATH));
-        initSsl(tomcat, serverSideVerificationEnabled, certificateFile, certificateKeyFile, certificateChainFile);
+        initSsl(tomcat, serverSideVerificationEnabled, certificateFile, certificateKeyFile, certificateChainFile,
+                sslImplementationName);
 
         TesterSupport.configureSSLImplementation(tomcat, sslImplementationName, useOpenSSL);
 
@@ -374,7 +409,7 @@ public class TestOcspIntegration extends TomcatBaseTest {
     }
 
     private static void initSsl(Tomcat tomcat, boolean serverSideVerificationEnabled, File certificateFile,
-            File certificateKeyFile, File certificateChainFile) {
+            File certificateKeyFile, File certificateChainFile, String sslImplementationName) {
         Connector connector = tomcat.getConnector();
         connector.setSecure(true);
         connector.setProperty("SSLEnabled", "true");
@@ -391,6 +426,16 @@ public class TestOcspIntegration extends TomcatBaseTest {
             sslHostConfig.setCertificateVerification("optionalNoCA");
         }
         sslHostConfig.setCaCertificateFile(certificateChainFile.getAbsolutePath());
+        if (OPENSSL_FFM_IMPLEMENTATION.equals(sslImplementationName)) {
+            // Need to use OpenSSLConf settings
+            OpenSSLConf conf = new OpenSSLConf();
+            sslHostConfig.setOpenSslConf(conf);
+            // Verification
+            OpenSSLConfCmd cmd = new OpenSSLConfCmd();
+            cmd.setName("OCSP_VERIFY_FLAGS");
+            cmd.setValue("16");
+            conf.addCmd(cmd);
+        }
         connector.addSslHostConfig(sslHostConfig);
     }
 
